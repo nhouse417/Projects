@@ -13,12 +13,40 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(Eigen3 REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc)
+find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(message_filters REQUIRED)
+find_package(tf2_ros REQUIRED)
+find_package(tf2_eigen REQUIRED)
+find_package(cv_bridge REQUIRED)
 
 # LiDAR -> image projection. Eigen only, so the tests link it without ROS.
 add_library(projection src/projection.cpp)
 target_include_directories(projection PUBLIC include)
 target_link_libraries(projection PUBLIC Eigen3::Eigen)
 target_compile_features(projection PUBLIC cxx_std_17)
+
+# The ROS node: camera image + LiDAR scan in, the image with the projected
+# points drawn on it out.
+add_executable(projection_node src/projection_node.cpp)
+# Only the C++ typesupport of each message package, and dead_strip_dylibs on
+# macOS, so the node doesn't load libpython at startup. See
+# detector_cpp/CMakeLists.txt.
+target_link_libraries(projection_node
+  projection
+  rclcpp::rclcpp
+  message_filters::message_filters
+  tf2_ros::tf2_ros
+  tf2_eigen::tf2_eigen
+  cv_bridge::cv_bridge
+  opencv_imgproc
+  sensor_msgs::sensor_msgs__rosidl_typesupport_cpp)
+if(APPLE)
+  target_link_options(projection_node PRIVATE -Wl,-dead_strip_dylibs)
+endif()
+
+install(TARGETS projection_node DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   # Not ament_add_gtest(); see detector_cpp/CMakeLists.txt for why.

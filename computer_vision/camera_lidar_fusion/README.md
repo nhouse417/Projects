@@ -2,7 +2,7 @@
 
 A C++ ROS 2 (Jazzy) pipeline that detects objects in the KITTI left color camera, uses the Velodyne LiDAR to estimate each object's 3D position, and evaluates the result against KITTI ground truth. Runs on macOS and Linux with RoboStack + pixi. RViz2 is the visualizer; there's no Gazebo.
 
-**Status:** done and verified on real KITTI data: the environment, the KITTI → rosbag2 converter, and the 2D detector (YOLO11n through ONNX Runtime C++). The detector's pre- and post-processing matches Ultralytics on real KITTI frames, and the node keeps up with the bags' 10 Hz at ~23 ms per frame on the CPU (~17 ms with Core ML). Next: the LiDAR→image projection check, then depth per detection → 3D positions, evaluation, and tests + CI.
+**Status:** done and verified on real KITTI data: the environment, the KITTI → rosbag2 converter, the 2D detector (YOLO11n through ONNX Runtime C++), and the LiDAR → image projection. The detector's pre- and post-processing matches Ultralytics on real KITTI frames, and the node keeps up with the bags' 10 Hz at ~23 ms per frame on the CPU (~17 ms with Core ML). Projected LiDAR points line up with the cars, pedestrians and poles in the image. Next: depth per detection → 3D positions, evaluation, and tests + CI.
 
 ## Setup
 
@@ -171,6 +171,21 @@ pixi run play bags/kitti_0000                                # terminal 2
 pixi run ws ros2 run rqt_image_view rqt_image_view           # terminal 3: pick /detector/image_annotated
 ```
 
+## Projection overlay
+
+`projection_node` (package `fusion_cpp`) checks the calibration chain by drawing every LiDAR point that lands in the camera image onto that image. It publishes `/projection/overlay` (`sensor_msgs/Image`, bgr8) with the camera image's header.
+
+- **Inputs:** the image, its `camera_info` and the Velodyne scan, paired by exact timestamp (`message_filters::TimeSynchronizer`). A frame missing any of the three is skipped, as are 0001's frames without a scan.
+- **Geometry:** the LiDAR → camera transform comes from TF (`camera_02` ← `velodyne`), and the intrinsics K come from `camera_info`. `project_points` moves each point into the camera frame, keeps it only if it's in front of the camera (z > 0), projects it with K, and keeps it only if it lands inside the image. It's a plain C++/Eigen function with 10 gtests: the pinhole formula, image edges, points behind the camera, the direction of the transform, and agreement with KITTI's own `P2 · R0_rect · Tr_velo_cam` chain on real calibration.
+- **Colors:** each point is a dot colored by its depth (camera z) on OpenCV's TURBO scale, from blue (near) to red at `max_depth` (50 m) and beyond.
+
+```bash
+pixi run ws ros2 launch kitti_bringup projection.launch.py bag:=bags/kitti_0000
+pixi run ws ros2 launch kitti_bringup projection.launch.py bag:=bags/kitti_0016 max_depth:=30.0
+```
+
+`projection.launch.py` includes `kitti.launch.py`, so `rviz:=false` and `delay:=<seconds>` work as with the detector. RViz2 shows the overlay in its Projection panel. By hand: `pixi run ws ros2 run fusion_cpp projection_node`, then `pixi run play bags/kitti_0000 --wait-for-all-acked 2000`.
+
 ## Notes
 
 - **Step 0 (converter):** tested on a synthetic sequence with real KITTI calibration. Tests cover parsing, timestamps, image/cloud round-trip, GT box placement, `/tf_static` latching, and agreement with the KITTI projection chain. `ros2 bag play` runs at 10 Hz, and `tf2_echo velodyne camera_02` shows the camera 0.27 m ahead of and 7 cm below the LiDAR.
@@ -214,3 +229,13 @@ pixi run ws ros2 run rqt_image_view rqt_image_view           # terminal 3: pick 
   - **Last frame:** `ros2 bag play` exits as soon as it has sent the last message, which can cut off the last 1.4 MB image before it's fully delivered (153 of 154). A longer `delay` doesn't help. The launch file plays with `--wait-for-all-acked 2000`, so the player waits up to 2 s for subscribers to confirm they have everything.
   - **With RViz2 open, a few frames are lost mid-run** (142 and 151 of 154 in two runs), and the 2 s windows swing between 12 and 27 frames. The node keeps up (its timings barely change), so the loss is in delivering large messages between processes while RViz2 renders the point cloud. The likely cause: Fast DDS's default shared-memory segment is 512 KB, so the 1.4 MB images and 1.9 MB clouds go over local UDP in fragments. That will be fixed in A3, where the fusion node needs every image–cloud pair. Until then the frame counts are measured without RViz2.
   - **At startup,** RViz2 logs "Error transforming pose from frame 'camera_rect' to frame 'velodyne'" from the GT box display for about 3 s, then draws the boxes.
+- **A2, projection overlay:** the points line up with the objects in both sequences. In 0000, the cyclist ahead, the parked car on the right and the poles on the left are covered by points that stop at their outlines. In 0016, each pedestrian crossing and each bollard is outlined by its own points. The color is nearly uniform within each object, so no background points land on it, and the road goes from blue to green as it recedes. A wrong transform or K would shift the points off the objects, more so toward the image edges.
+  - **K per sequence**, as the node logs it from `camera_info`. Every sequence has its own calibration, which is why the node takes K with each frame instead of caching the first one:
+
+    | Sequence | Image | fx = fy | cx | cy |
+    |---|---|---|---|---|
+    | 0000 | 1242×375 | 721.54 | 609.56 | 172.85 |
+    | 0016 | 1224×370 | 707.05 | 604.08 | 180.51 |
+
+  - **Points only cover the lower part of the image.** The HDL-64E's vertical field of view is about +2° to −24.8°, so it never sees the tree tops or upper floors.
+  - **Frames are lost even without RViz2,** and not because the node falls behind. A version of the node that did no work, with temporary per-topic counters, received 208 images, 203 camera_infos and 209 scans on 0016, which paired into 202 frames. So the loss happens in delivery, before the synchronizer, and even the small `camera_info` messages are lost. Through the launch file without RViz2, 0000 gave 148 of 154. With RViz2 (whose config also subscribes to the 1.9 MB cloud), 0000 gave 151, and 0016 gave 203 with RViz2 started first and 191 with it started during playback. `/tf_static` was also delivered 2.5 s or more after playback started, so the first frames are skipped for a missing transform. This node subscribes to the image and the scan, about 3.3 MB per frame, so it hits the transport limit described under the A1 launch file even without RViz2. The fix is the first step of A3.

@@ -20,6 +20,8 @@ find_package(message_filters REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_eigen REQUIRED)
 find_package(cv_bridge REQUIRED)
+find_package(vision_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 
 # LiDAR -> image projection. Eigen only, so the tests link it without ROS.
 add_library(projection src/projection.cpp)
@@ -50,7 +52,22 @@ if(APPLE)
   target_link_options(projection_node PRIVATE -Wl,-dead_strip_dylibs)
 endif()
 
-install(TARGETS projection_node DESTINATION lib/${PROJECT_NAME})
+# A3: 2D detections + LiDAR scan in, 3D detections and RViz markers out.
+add_executable(fusion_node src/fusion_node.cpp)
+target_link_libraries(fusion_node
+  box_depth
+  rclcpp::rclcpp
+  message_filters::message_filters
+  tf2_ros::tf2_ros
+  tf2_eigen::tf2_eigen
+  sensor_msgs::sensor_msgs__rosidl_typesupport_cpp
+  vision_msgs::vision_msgs__rosidl_typesupport_cpp
+  visualization_msgs::visualization_msgs__rosidl_typesupport_cpp)
+if(APPLE)
+  target_link_options(fusion_node PRIVATE -Wl,-dead_strip_dylibs)
+endif()
+
+install(TARGETS projection_node fusion_node DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   # Not ament_add_gtest(); see detector_cpp/CMakeLists.txt for why.

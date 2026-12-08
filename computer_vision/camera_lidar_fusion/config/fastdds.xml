@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  Fast DDS profile for every ROS 2 process started through pixi
+  (FASTRTPS_DEFAULT_PROFILES_FILE in pixi.toml's [activation.env]).
+
+  Shared memory only, with a 64 MB segment per participant. The default
+  segment is 512 KB, smaller than one camera image (1.4 MB) or LiDAR scan
+  (1.9 MB). With the default, large messages were delivered late or lost:
+  with RViz2 open, detections reached the fusion node 0.7 s (median) to 1.8 s
+  after their scan, past the synchronizer's 10-frame queue, and only 27 to 45
+  of 154 frames on kitti_0000 were fused. With this profile, every frame of
+  0000 and 0016 is fused with RViz2 open, and detections arrive about 30 ms
+  after their scan.
+
+  Shared memory only also means no ROS traffic to or from other machines.
+  Everything in this project runs on one host.
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>shm_large</transport_id>
+      <type>SHM</type>
+      <segment_size>67108864</segment_size>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="shm_large" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>shm_large</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>

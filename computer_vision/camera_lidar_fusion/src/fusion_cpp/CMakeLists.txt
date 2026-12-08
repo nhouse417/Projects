@@ -20,12 +20,18 @@ find_package(message_filters REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_eigen REQUIRED)
 find_package(cv_bridge REQUIRED)
+find_package(vision_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 
 # LiDAR -> image projection. Eigen only, so the tests link it without ROS.
 add_library(projection src/projection.cpp)
 target_include_directories(projection PUBLIC include)
 target_link_libraries(projection PUBLIC Eigen3::Eigen)
 target_compile_features(projection PUBLIC cxx_std_17)
+
+# Depth per detection box from the projected points. No ROS either.
+add_library(box_depth src/box_depth.cpp)
+target_link_libraries(box_depth PUBLIC projection)
 
 # The ROS node: camera image + LiDAR scan in, the image with the projected
 # points drawn on it out.
@@ -46,7 +52,22 @@ if(APPLE)
   target_link_options(projection_node PRIVATE -Wl,-dead_strip_dylibs)
 endif()
 
-install(TARGETS projection_node DESTINATION lib/${PROJECT_NAME})
+# A3: 2D detections + LiDAR scan in, 3D detections and RViz markers out.
+add_executable(fusion_node src/fusion_node.cpp)
+target_link_libraries(fusion_node
+  box_depth
+  rclcpp::rclcpp
+  message_filters::message_filters
+  tf2_ros::tf2_ros
+  tf2_eigen::tf2_eigen
+  sensor_msgs::sensor_msgs__rosidl_typesupport_cpp
+  vision_msgs::vision_msgs__rosidl_typesupport_cpp
+  visualization_msgs::visualization_msgs__rosidl_typesupport_cpp)
+if(APPLE)
+  target_link_options(fusion_node PRIVATE -Wl,-dead_strip_dylibs)
+endif()
+
+install(TARGETS projection_node fusion_node DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   # Not ament_add_gtest(); see detector_cpp/CMakeLists.txt for why.
@@ -56,6 +77,10 @@ if(BUILD_TESTING)
   add_executable(test_projection test/test_projection.cpp)
   target_link_libraries(test_projection projection GTest::gtest_main)
   ament_add_gtest_test(test_projection)
+
+  add_executable(test_box_depth test/test_box_depth.cpp)
+  target_link_libraries(test_box_depth box_depth GTest::gtest_main)
+  ament_add_gtest_test(test_box_depth)
 endif()
 
 ament_package()

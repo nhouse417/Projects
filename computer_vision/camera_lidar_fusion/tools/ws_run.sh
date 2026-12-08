@@ -16,4 +16,8 @@ if [[ $# -eq 0 ]]; then
 fi
 
 source "$root/install/setup.bash"
+# A run with RViz2 can leave its Fast DDS shared-memory segment (64 MB with
+# config/fastdds.xml) in /tmp/boost_interprocess. This removes only segments
+# that no running process holds.
+fastdds shm clean > /dev/null 2>&1 || true
 exec "$@"

@@ -2,7 +2,7 @@
 
 A C++ ROS 2 (Jazzy) pipeline that detects objects in the KITTI left color camera, uses the Velodyne LiDAR to estimate each object's 3D position, and evaluates the result against KITTI ground truth. Runs on macOS and Linux with RoboStack + pixi. RViz2 is the visualizer; there's no Gazebo.
 
-**Status:** done and verified on real KITTI data: the environment, the KITTI → rosbag2 converter, the 2D detector (YOLO11n through ONNX Runtime C++), and the LiDAR → image projection. The detector's pre- and post-processing matches Ultralytics on real KITTI frames, and the node keeps up with the bags' 10 Hz at ~23 ms per frame on the CPU (~17 ms with Core ML). Projected LiDAR points line up with the cars, pedestrians and poles in the image. Next: depth per detection → 3D positions, evaluation, and tests + CI.
+**Status:** done and verified on real KITTI data: the environment, the KITTI → rosbag2 converter, the 2D detector (YOLO11n through ONNX Runtime C++), the LiDAR → image projection, and a 3D position for each detection from the LiDAR points inside its box. The detector's pre- and post-processing matches Ultralytics on real KITTI frames, and the node keeps up with the bags' 10 Hz at ~23 ms per frame on the CPU (~17 ms with Core ML). Projected LiDAR points line up with the cars, pedestrians and poles in the image. Every frame of both test sequences is fused, and the 3D positions land on the GT boxes of the cars in RViz2. Next: evaluation against KITTI ground truth, and tests + CI.
 
 ## Setup
 
@@ -15,6 +15,7 @@ pixi run format       # clang-format every C++ file in src/
 ```
 
 - **Running the built packages:** `pixi run ws <command>` sources `install/setup.bash` first, e.g. `pixi run ws ros2 launch kitti_bringup kitti.launch.py bag:=bags/kitti_0000`.
+- **Fast DDS profile:** every process started through pixi loads `config/fastdds.xml` (shared memory only, with room for the 1.4 MB images and 1.9 MB scans; see the A3 transport note). Run `ros2` command-line tools through pixi too (`pixi run ws ros2 topic hz ...`), or they won't see the nodes.
 - **Editor IntelliSense:** `pixi run build` also writes `build/compile_commands.json`. clangd finds it on its own; for VS Code's C/C++ extension, set `"C_Cpp.default.compileCommands": "${workspaceFolder}/build/compile_commands.json"`.
 - **Formatting:** `.clang-format` is Google style with a 100-column limit (ROS 2's C++ style is based on Google's). To format on save in VS Code, point `"C_Cpp.clang_format_path"` at `.pixi/envs/default/bin/clang-format` and turn on `editor.formatOnSave` for C++.
 - **gtest:** the C++ tests link conda-forge's gtest rather than using `ament_add_gtest()`. The conda compiler puts `$CONDA_PREFIX/include` ahead of every `-isystem`, so `gtest_vendor`'s 1.14 sources would compile against conda-forge's 1.18 headers and fail.
@@ -186,6 +187,36 @@ pixi run ws ros2 launch kitti_bringup projection.launch.py bag:=bags/kitti_0016 
 
 `projection.launch.py` includes `kitti.launch.py`, so `rviz:=false` and `delay:=<seconds>` work as with the detector. RViz2 shows the overlay in its Projection panel. By hand: `pixi run ws ros2 run fusion_cpp projection_node`, then `pixi run play bags/kitti_0000 --wait-for-all-acked 2000`.
 
+## 3D detections
+
+`fusion_node` (package `fusion_cpp`) gives each 2D detection a 3D position from the LiDAR points that land inside its box. It publishes:
+
+| Topic | Type | Content |
+|---|---|---|
+| `/fusion/detections_3d` | `vision_msgs/Detection3DArray` | one detection per 2D box with enough LiDAR points: the class and score of the 2D detection, and a position in the `camera_02` frame (x right, y down, z forward) |
+| `/fusion/markers` | `visualization_msgs/MarkerArray` | a 0.5 m sphere per detection, green for cars and red for pedestrians, with one marker namespace per class |
+
+Both copy the header of the detections, so they carry the image's timestamp.
+
+- **Inputs:** the detector's `/detector/detections`, `camera_info` and the scan, paired by exact timestamp. The node doesn't need the image itself, which keeps 1.4 MB per frame off it.
+- **Depth per box:** the scan is projected into the image with `project_points`, as in the overlay. Each box is shrunk about its center to `box_shrink` (0.8) of its width and height, which leaves out the background points just inside its edges. The depth is the `depth_percentile` (0.5, the median) of the depths of the points in the shrunk box. A few stray points from the background or a closer object barely move the median, but they would pull a mean. A box with fewer than `min_points` (5) points gets no 3D detection and is counted in `boxes_no_depth`.
+- **Position:** the box center is back-projected at that depth: X = (u − cx)·Z/fx, Y = (v − cy)·Z/fy, Z = depth. The 3D box size is the 2D box's width and height at that depth, with the length set to the width because a single camera view can't measure it. Only the position is meant to be used.
+- **Library:** `shrink_box`, `depths_in_box` and `robust_depth` (`box_depth.hpp`) and `back_project` (`projection.hpp`) are plain C++/Eigen functions with 17 gtests:
+  - shrinking about the box center
+  - the half-open box edges
+  - the rounded percentile index
+  - too few points and empty input
+  - a median that ignores background bleed
+  - back-projection undoing `project_points`
+- **Parameters** are read-only and range-checked when declared: `box_shrink` 0.1–1, `depth_percentile` 0–1, `min_points` 1–1000. An out-of-range value stops the node at startup. Every 2 s the node logs how many frames, boxes and boxes without a depth it has handled so far.
+
+```bash
+pixi run ws ros2 launch kitti_bringup fusion.launch.py bag:=bags/kitti_0000
+pixi run ws ros2 launch kitti_bringup fusion.launch.py bag:=bags/kitti_0016 depth_percentile:=0.3 box_shrink:=0.7 min_points:=10
+```
+
+`fusion.launch.py` starts the detector and the fusion node and includes `kitti.launch.py`, so `use_coreml`, `rviz:=false` and `delay:=<seconds>` work as before. In RViz2 (fixed frame `velodyne`) the spheres appear among the point cloud and the GT boxes, and the Detections panel shows the 2D boxes they came from.
+
 ## Notes
 
 - **Step 0 (converter):** tested on a synthetic sequence with real KITTI calibration. Tests cover parsing, timestamps, image/cloud round-trip, GT box placement, `/tf_static` latching, and agreement with the KITTI projection chain. `ros2 bag play` runs at 10 Hz, and `tf2_echo velodyne camera_02` shows the camera 0.27 m ahead of and 7 cm below the LiDAR.
@@ -227,7 +258,7 @@ pixi run ws ros2 launch kitti_bringup projection.launch.py bag:=bags/kitti_0016 
   - **Warm-up:** the first run of a new Core ML session took 1.6 s while the model was compiled for the GPU. At 10 Hz the subscription queue (10 messages) would overflow and drop frames, so `OnnxModel` runs once on a dummy input when it loads, before the node subscribes.
 - **A1, launch file and frame count:** with `detector.launch.py ... rviz:=false`, every frame is processed: 154 (0000) and 209 (0016) on the CPU, and 209 (0016) with Core ML. Every full 2 s window holds 20 frames, and `ros2 topic hz /detector/detections` averages 10.0 Hz (0.067–0.133 s between messages).
   - **Last frame:** `ros2 bag play` exits as soon as it has sent the last message, which can cut off the last 1.4 MB image before it's fully delivered (153 of 154). A longer `delay` doesn't help. The launch file plays with `--wait-for-all-acked 2000`, so the player waits up to 2 s for subscribers to confirm they have everything.
-  - **With RViz2 open, a few frames are lost mid-run** (142 and 151 of 154 in two runs), and the 2 s windows swing between 12 and 27 frames. The node keeps up (its timings barely change), so the loss is in delivering large messages between processes while RViz2 renders the point cloud. The likely cause: Fast DDS's default shared-memory segment is 512 KB, so the 1.4 MB images and 1.9 MB clouds go over local UDP in fragments. That will be fixed in A3, where the fusion node needs every image–cloud pair. Until then the frame counts are measured without RViz2.
+  - **With RViz2 open, a few frames are lost mid-run** (142 and 151 of 154 in two runs), and the 2 s windows swing between 12 and 27 frames. The node keeps up (its timings barely change), so the loss is in delivering large messages between processes while RViz2 renders the point cloud. The likely cause: Fast DDS's default shared-memory segment is 512 KB, so the 1.4 MB images and 1.9 MB clouds go over local UDP in fragments. Fixed in A3 with a larger shared-memory segment (see the A3 transport note below): 154 of 154 with RViz2 open.
   - **At startup,** RViz2 logs "Error transforming pose from frame 'camera_rect' to frame 'velodyne'" from the GT box display for about 3 s, then draws the boxes.
 - **A2, projection overlay:** the points line up with the objects in both sequences. In 0000, the cyclist ahead, the parked car on the right and the poles on the left are covered by points that stop at their outlines. In 0016, each pedestrian crossing and each bollard is outlined by its own points. The color is nearly uniform within each object, so no background points land on it, and the road goes from blue to green as it recedes. A wrong transform or K would shift the points off the objects, more so toward the image edges.
   - **K per sequence**, as the node logs it from `camera_info`. Every sequence has its own calibration, which is why the node takes K with each frame instead of caching the first one:
@@ -238,4 +269,30 @@ pixi run ws ros2 launch kitti_bringup projection.launch.py bag:=bags/kitti_0016 
     | 0016 | 1224×370 | 707.05 | 604.08 | 180.51 |
 
   - **Points only cover the lower part of the image.** The HDL-64E's vertical field of view is about +2° to −24.8°, so it never sees the tree tops or upper floors.
-  - **Frames are lost even without RViz2,** and not because the node falls behind. A version of the node that did no work, with temporary per-topic counters, received 208 images, 203 camera_infos and 209 scans on 0016, which paired into 202 frames. So the loss happens in delivery, before the synchronizer, and even the small `camera_info` messages are lost. Through the launch file without RViz2, 0000 gave 148 of 154. With RViz2 (whose config also subscribes to the 1.9 MB cloud), 0000 gave 151, and 0016 gave 203 with RViz2 started first and 191 with it started during playback. `/tf_static` was also delivered 2.5 s or more after playback started, so the first frames are skipped for a missing transform. This node subscribes to the image and the scan, about 3.3 MB per frame, so it hits the transport limit described under the A1 launch file even without RViz2. The fix is the first step of A3.
+  - **Frames are lost even without RViz2,** and not because the node falls behind. A version of the node that did no work, with temporary per-topic counters, received 208 images, 203 camera_infos and 209 scans on 0016, which paired into 202 frames. So the loss happens in delivery, before the synchronizer, and even the small `camera_info` messages are lost. Through the launch file without RViz2, 0000 gave 148 of 154. With RViz2 (whose config also subscribes to the 1.9 MB cloud), 0000 gave 151, and 0016 gave 203 with RViz2 started first and 191 with it started during playback. `/tf_static` was also delivered 2.5 s or more after playback started, so the first frames are skipped for a missing transform. This node subscribes to the image and the scan, about 3.3 MB per frame, so it hits the transport limit described under the A1 launch file even without RViz2. Fixed in A3 (see the transport note below): 209 of 209 on 0016 with RViz2 open, and no missing-transform warnings.
+- **A3, 3D detections:** results with the default parameters and RViz2 open:
+
+  | | 0000 | 0016 |
+  |---|---|---|
+  | Frames fused | 154 / 154 | 209 / 209 |
+  | 2D boxes | 1,193 (7.7 per frame) | 2,785 (13.3 per frame) |
+  | Boxes with too few LiDAR points | 89 (7.5%) | 1 (0.04%) |
+
+  - **The spheres sit on the side of each car that faces the sensor,** not at the center of its GT box. Cars parked on the right get the sphere on their left face, and cars on the left on their right face. The LiDAR only hits the near surface, so the median depth is the near surface's depth. A4 measures this offset against KITTI's box centers.
+  - **Some spheres have no GT box,** mostly far down the road. The converter drops KITTI's `DontCare` labels, which mark distant and hard-to-label objects, so these may be real objects without a label. A4 should ignore detections in `DontCare` regions, as KITTI's own evaluation does.
+  - **Detector errors carry over into 3D.** The cyclist in 0000 gets a red Pedestrian sphere inside its Cyclist GT box. A `person` false positive at the image's left edge, on a parked car cut off by the border, gets that car's depth.
+  - **The boxes without a depth in 0000 are distant cars.** All 89 are `Car`, with a median box of 15 × 15 px (8–33 px tall), against 55 px for the boxes that got a depth. Their centers sit on the horizon straight down the road. A 1.5 m tall car is 15 px tall at about 74 m (61–80 m for the middle half of these boxes). After the 0.8 shrink, such a box spans about 1° each way, which the HDL-64E samples with roughly 30 beams, yet fewer than 5 points come back from a car that far. None appear in the first 87 frames; they start once more of the street ahead comes into view. Their median score is 0.36 (0.66 for the boxes with a depth), so some may not be cars at all, which A4 will show. A small probe that compares `/detector/detections` with `/fusion/detections_3d` frame by frame listed these boxes.
+  - **Display lag:** the markers come out of the detector and the fusion node about 30 ms after RViz2 draws the scan of the same frame, so while the car drives they trail the point cloud slightly. Before the transport fix (next note) they trailed by seconds. The messages carry the image's timestamp, so A4's matching isn't affected.
+  - **Tuning:** on 0016, `depth_percentile:=0.3 box_shrink:=0.7 min_points:=10` leaves 9 boxes without a depth instead of 1, since a smaller box and a higher minimum turn more boxes away. Whether the spheres land closer to the truth can only be measured against GT, in A4, so the defaults stay until then.
+- **A3, large-message transport (`config/fastdds.xml`):** every process started through pixi loads a Fast DDS profile that uses shared memory only, with a 64 MB segment per process instead of the default 512 KB, which is smaller than one image (1.4 MB) or scan (1.9 MB). Measured with `fusion.launch.py` and RViz2 open, three runs per row:
+
+  | Fast DDS | Fused frames, 0000 (of 154) | Detector frames, 0000 | Fused frames, 0016 (of 209) | Detections behind their scan, median (max) |
+  |---|---|---|---|---|
+  | Default | 27, 35, 45 | 130–133 | not run | 0.7–0.8 s (1.8 s) |
+  | `config/fastdds.xml` | 154, 154, 154 | 154 | 209, 209, 209 | 28–31 ms (0.28 s) |
+
+  - **Why so few frames were fused:** the synchronizer keeps the last 10 timestamps (1 s at 10 Hz). With the default transport, a typical detection reached it 0.7 s after its scan, and many took over 1 s, by which time their scan had been dropped from the queue. With the profile, a detection arrives about 30 ms after its scan, which is the detector's own processing time. A small probe subscribed to `camera_info` (sent with the scan) and the detections measured these delays: in two extra runs for the default, and in the same runs for the profile.
+  - **Without RViz2,** the default fused 136–152 of 154 frames. RViz2's subscriptions to the scan and the annotated image add about 3.3 MB per frame.
+  - **The other launch files** with the profile: `detector.launch.py` processes 154 of 154 with RViz2 open, `projection.launch.py` 209 of 209 on 0016 with RViz2, and `fusion.launch.py` 209 of 209 both without RViz2 and with `use_coreml:=true`. `/tf_static` now arrives in time, so the first frames are no longer skipped for a missing transform.
+  - **Fast DDS's built-in transport switches didn't help.** `FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA`, `SHM` and `UDPv4` keep the default segment size. On 0016 without RViz2 they gave 120–207 of 209 frames, within the run-to-run spread of the default (146–206).
+  - **Costs:** no ROS traffic to or from other machines (everything here runs on one host). Command-line tools must also run through pixi (`pixi run ws ros2 topic hz ...`) to load the profile. A `ros2` daemon started before the change can't see the nodes, so stop it once with `pixi run ws ros2 daemon stop`. A run with RViz2 can leave its 64 MB segment behind in `/tmp/boost_interprocess`. `tools/ws_run.sh` runs `fastdds shm clean` first, which removes only segments that no running process holds.

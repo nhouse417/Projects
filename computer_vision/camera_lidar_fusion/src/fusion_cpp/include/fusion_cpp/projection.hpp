@@ -34,4 +34,11 @@ std::vector<ProjectedPoint> project_points(const std::vector<Eigen::Vector3f>& p
                                            const Eigen::Isometry3d& T_cam_velo,
                                            const Eigen::Matrix3d& K, int image_w, int image_h);
 
+// The projection run backwards for one pixel: the camera-frame point on pixel
+// (u, v)'s ray whose camera z is depth,
+//   X_cam = depth * K^-1 * [u, v, 1]^T.
+// depth is camera z, as in ProjectedPoint::depth, not the distance along the
+// ray. Projecting the result with K lands back on (u, v).
+Eigen::Vector3d back_project(float u, float v, float depth, const Eigen::Matrix3d& K);
+
 }  // namespace fusion_cpp

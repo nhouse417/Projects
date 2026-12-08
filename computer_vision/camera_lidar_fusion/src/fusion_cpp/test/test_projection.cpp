@@ -189,5 +189,54 @@ TEST(ProjectPoints, KittiCalibrationMatchesP2Chain) {
   EXPECT_EQ(out[3].index, 3);
 }
 
+// back_project
+
+constexpr double kMeterTolerance = 1e-6;
+
+// The principal point's ray is the optical axis: straight ahead at any depth.
+TEST(BackProject, PrincipalPointIsOnTheAxis) {
+  const Eigen::Vector3d X = back_project(320, 240, 10, simple_k());
+  EXPECT_NEAR(X.x(), 0, kMeterTolerance);
+  EXPECT_NEAR(X.y(), 0, kMeterTolerance);
+  EXPECT_NEAR(X.z(), 10, kMeterTolerance);
+}
+
+// KnownPoint run backwards: x = (u - cx) * z / fx = (480 - 320) * 8 / 640 = 2,
+// y = (v - cy) * z / fy = (180 - 240) * 8 / 480 = -1.
+TEST(BackProject, KnownPixel) {
+  const Eigen::Vector3d X = back_project(480, 180, 8, simple_k());
+  EXPECT_NEAR(X.x(), 2, kMeterTolerance);
+  EXPECT_NEAR(X.y(), -1, kMeterTolerance);
+  EXPECT_NEAR(X.z(), 8, kMeterTolerance);
+}
+
+// The image corner is far off-axis: (-6, -6, 12) is 14.7 m from the camera.
+// Its z must still be the depth, not the distance along the ray.
+TEST(BackProject, DepthIsCameraZ) {
+  const Eigen::Vector3d X = back_project(0, 0, 12, simple_k());
+  EXPECT_NEAR(X.x(), -6, kMeterTolerance);
+  EXPECT_NEAR(X.y(), -6, kMeterTolerance);
+  EXPECT_NEAR(X.z(), 12, kMeterTolerance);
+}
+
+// Project camera-frame points with KITTI's K, then back-project each pixel at
+// its depth: the original points come back.
+TEST(BackProject, UndoesProjectPoints) {
+  Eigen::Matrix3d K;
+  K << 7.215377e+02, 0, 6.095593e+02,  //
+      0, 7.215377e+02, 1.728540e+02,   //
+      0, 0, 1;
+  const std::vector<Eigen::Vector3f> points{{3, 1, 15}, {-4, 1.5f, 7}, {10, -0.5f, 40}};
+  const std::vector<ProjectedPoint> out =
+      project_points(points, Eigen::Isometry3d::Identity(), K, 1242, 375);
+  ASSERT_EQ(out.size(), 3u);
+
+  for (const ProjectedPoint& p : out) {
+    const Eigen::Vector3d X = back_project(p.u, p.v, p.depth, K);
+    const Eigen::Vector3d expected = points[p.index].cast<double>();
+    EXPECT_NEAR((X - expected).norm(), 0, 1e-3) << "point " << p.index;
+  }
+}
+
 }  // namespace
 }  // namespace fusion_cpp

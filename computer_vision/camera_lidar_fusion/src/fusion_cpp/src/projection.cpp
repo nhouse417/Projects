@@ -24,4 +24,10 @@ std::vector<ProjectedPoint> project_points(const std::vector<Eigen::Vector3f>& p
   return result;
 }
 
+Eigen::Vector3d back_project(float u, float v, float depth, const Eigen::Matrix3d& K) {
+  const double X = ((u - K(0, 2)) * depth) / K(0, 0);
+  const double Y = ((v - K(1, 2)) * depth) / K(1, 1);
+  return Eigen::Vector3d(X, Y, depth);
+}
+
 }  // namespace fusion_cpp

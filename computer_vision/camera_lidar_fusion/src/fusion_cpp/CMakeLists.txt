@@ -27,6 +27,10 @@ target_include_directories(projection PUBLIC include)
 target_link_libraries(projection PUBLIC Eigen3::Eigen)
 target_compile_features(projection PUBLIC cxx_std_17)
 
+# Depth per detection box from the projected points. No ROS either.
+add_library(box_depth src/box_depth.cpp)
+target_link_libraries(box_depth PUBLIC projection)
+
 # The ROS node: camera image + LiDAR scan in, the image with the projected
 # points drawn on it out.
 add_executable(projection_node src/projection_node.cpp)
@@ -56,6 +60,10 @@ if(BUILD_TESTING)
   add_executable(test_projection test/test_projection.cpp)
   target_link_libraries(test_projection projection GTest::gtest_main)
   ament_add_gtest_test(test_projection)
+
+  add_executable(test_box_depth test/test_box_depth.cpp)
+  target_link_libraries(test_box_depth box_depth GTest::gtest_main)
+  ament_add_gtest_test(test_box_depth)
 endif()
 
 ament_package()

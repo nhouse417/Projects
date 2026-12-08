@@ -43,6 +43,11 @@ pytest = ">=8,<9"
 opencv = ">=4.13.0,<5"
 clang-format = ">=23.1.4,<24"
 
+[activation.env]
+# Large shared-memory segments for Fast DDS, so 1.4 MB images and 1.9 MB scans
+# reach every node on time (reasons and measurements in the file).
+FASTRTPS_DEFAULT_PROFILES_FILE = "$PIXI_PROJECT_ROOT/config/fastdds.xml"
+
 # YOLO -> ONNX export. A separate environment with no ROS, so PyTorch never
 # enters the default environment that builds and runs the nodes. CI never
 # installs it, so it is only solved for macOS.

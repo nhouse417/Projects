@@ -16,6 +16,8 @@ CLAUDE.md
 # Anchored to this folder, so test fixture folders named data/ aren't ignored.
 /data/
 /bags/
+# Recordings of pipeline runs for the evaluation (eval.launch.py)
+/results/
 
 # Exported models and downloaded weights (Ultralytics weights are AGPL-3.0)
 models/*.onnx

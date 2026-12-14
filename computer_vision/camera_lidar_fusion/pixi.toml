@@ -6,7 +6,7 @@ version = "0.1.0"
 
 [tasks]
 kitti-to-bag = { cmd = "python tools/kitti_to_bag.py", description = "Convert KITTI tracking sequences to rosbag2: pixi run kitti-to-bag 0000 0001" }
-test-tools = { cmd = "python -m pytest tests -q", description = "Python tests for tools/" }
+test-tools = { cmd = "python -m pytest tests -q", description = "Python tests for tools/ and eval/" }
 play = { cmd = "ros2 bag play", description = "Play a bag: pixi run play bags/kitti_0000" }
 rviz = { cmd = "rviz2 -d src/kitti_bringup/rviz/kitti.rviz", description = "RViz2 with image, cloud, TF and GT boxes" }
 # --base-paths src keeps colcon from crawling .pixi/, which holds hundreds of ROS package.xml files.
@@ -18,6 +18,7 @@ build = { cmd = "colcon build --base-paths src --symlink-install --event-handler
 test = { cmd = "colcon test --base-paths src && colcon test-result --verbose", depends-on = ["build"], description = "Build, then run the C++ tests (gtest via colcon); fails if any test fails" }
 format = { cmd = "find src -name '*.[ch]pp' -exec clang-format -i {} +", description = "Format every C++ file in src/ with clang-format (style in .clang-format)" }
 ws = { cmd = "bash tools/ws_run.sh", description = "Run a command with install/ sourced: pixi run ws ros2 launch kitti_bringup kitti.launch.py bag:=bags/kitti_0000" }
+eval = { cmd = "python eval/eval_localization.py", description = "Evaluate recordings from eval.launch.py against KITTI labels: pixi run eval 0000 0016 0011" }
 
 [dependencies]
 ros-jazzy-desktop = ">=0.11.0,<0.12"

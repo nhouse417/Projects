@@ -22,6 +22,7 @@ find_package(tf2_eigen REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(vision_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(detector_cpp REQUIRED)
 
 # LiDAR -> image projection. Eigen only, so the tests link it without ROS.
 add_library(projection src/projection.cpp)
@@ -56,6 +57,7 @@ endif()
 add_executable(fusion_node src/fusion_node.cpp)
 target_link_libraries(fusion_node
   box_depth
+  detector_cpp::latency_stats
   rclcpp::rclcpp
   message_filters::message_filters
   tf2_ros::tf2_ros

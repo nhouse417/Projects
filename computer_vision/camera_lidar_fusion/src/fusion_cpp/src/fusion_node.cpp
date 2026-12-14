@@ -48,6 +48,11 @@ std_msgs::msg::ColorRGBA class_color(const std::string& class_id) {
   return color;
 }
 
+double ms_between(std::chrono::steady_clock::time_point end,
+                  std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(end - start).count();
+}
+
 }  // namespace
 
 FusionNode::FusionNode() : rclcpp::Node("fusion") {
@@ -88,6 +93,7 @@ void FusionNode::on_frame(const vision_msgs::msg::Detection2DArray::ConstSharedP
                           const sensor_msgs::msg::PointCloud2::ConstSharedPtr& cloud) {
   ++frames_;
 
+  const auto t0 = std::chrono::steady_clock::now();
   const Eigen::Matrix3d K =
       Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(camera_info->k.data());
 
@@ -118,11 +124,15 @@ void FusionNode::on_frame(const vision_msgs::msg::Detection2DArray::ConstSharedP
       project_points(points, t_cam_velo, K, static_cast<int>(camera_info->width),
                      static_cast<int>(camera_info->height));
 
+  const auto t1 = std::chrono::steady_clock::now();
+  project_stats_.add(ms_between(t1, t0));
+
   vision_msgs::msg::Detection3DArray dets_3d;
   dets_3d.header = detections->header;
 
-  for (const auto& det : detections->detections) {
+  for (std::size_t i = 0; i < detections->detections.size(); ++i) {
     ++boxes_;
+    const auto& det = detections->detections[i];
     Box2D det_bbox;
     det_bbox.x1 = det.bbox.center.position.x - (det.bbox.size_x / 2);
     det_bbox.y1 = det.bbox.center.position.y - (det.bbox.size_y / 2);
@@ -144,12 +154,16 @@ void FusionNode::on_frame(const vision_msgs::msg::Detection2DArray::ConstSharedP
     vision_msgs::msg::Detection3D det_3d;
     det_3d.header = det.header;
     det_3d.results = det.results;
+    det_3d.id = std::to_string(i);
     det_3d.bbox.center.position = tf2::toMsg(position);
     det_3d.bbox.size.x = det.bbox.size_x * (*depth / K(0, 0));
     det_3d.bbox.size.y = det.bbox.size_y * (*depth / K(1, 1));
     det_3d.bbox.size.z = det_3d.bbox.size.x;
     dets_3d.detections.push_back(std::move(det_3d));
   }
+
+  const auto t2 = std::chrono::steady_clock::now();
+  boxes_stats_.add(ms_between(t2, t1));
 
   visualization_msgs::msg::MarkerArray dets3d_markers;
   visualization_msgs::msg::Marker clear;
@@ -177,6 +191,9 @@ void FusionNode::on_frame(const vision_msgs::msg::Detection2DArray::ConstSharedP
 
   detections_3d_pub_->publish(dets_3d);
   markers_pub_->publish(dets3d_markers);
+  const auto t3 = std::chrono::steady_clock::now();
+  output_stats_.add(ms_between(t3, t2));
+  total_stats_.add(ms_between(t3, t0));
 }
 
 void FusionNode::log_counts() {
@@ -185,6 +202,21 @@ void FusionNode::log_counts() {
   logged_frames_ = frames_;
   RCLCPP_INFO(get_logger(), "frames %zu boxes %zu boxes_no_depth %zu", frames_, boxes_,
               boxes_no_depth_);
+
+  // Frames that fail the tf lookup (before /tf_static arrives) return before
+  // any timing, so a window can have new frames but no samples.
+  if (project_stats_.size() == 0) return;
+  RCLCPP_INFO(get_logger(),
+              "window %zu | project %.2f / %.2f | boxes %.2f / %.2f | output %.2f / %.2f | "
+              "total %.2f / %.2f ms (mean/p95)",
+              project_stats_.size(), project_stats_.mean(), project_stats_.p95(),
+              boxes_stats_.mean(), boxes_stats_.p95(), output_stats_.mean(), output_stats_.p95(),
+              total_stats_.mean(), total_stats_.p95());
+
+  project_stats_.clear();
+  boxes_stats_.clear();
+  output_stats_.clear();
+  total_stats_.clear();
 }
 
 }  // namespace fusion_cpp

@@ -33,9 +33,12 @@ target_link_libraries(onnx_model PUBLIC onnxruntime::onnxruntime)
 target_compile_features(onnx_model PUBLIC cxx_std_17)
 
 # Per-stage latency (mean and p95) for the node's log. Plain C++, so the tests
-# link it without ROS.
+# link it without ROS. Exported (below) because fusion_cpp's node times its
+# stages with it too.
 add_library(latency_stats src/latency_stats.cpp)
-target_include_directories(latency_stats PUBLIC include)
+target_include_directories(latency_stats PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
 target_compile_features(latency_stats PUBLIC cxx_std_17)
 
 # The ROS node: camera image in, Detection2DArray and an annotated image out.
@@ -60,6 +63,15 @@ if(APPLE)
 endif()
 
 install(TARGETS detector_node DESTINATION lib/${PROJECT_NAME})
+
+# Other packages use it as detector_cpp::latency_stats after find_package(detector_cpp).
+install(TARGETS latency_stats EXPORT export_${PROJECT_NAME}
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin)
+install(FILES include/detector_cpp/latency_stats.hpp
+  DESTINATION include/${PROJECT_NAME}/detector_cpp)
+ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 
 if(BUILD_TESTING)
   # Not ament_add_gtest(): it compiles gtest_vendor's 1.14 sources, but the

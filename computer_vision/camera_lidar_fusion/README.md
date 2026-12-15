@@ -2,7 +2,7 @@
 
 A C++ ROS 2 (Jazzy) pipeline that detects objects in the KITTI left color camera, uses the Velodyne LiDAR to estimate each object's 3D position, and evaluates the result against KITTI ground truth. Runs on macOS and Linux with RoboStack + pixi. RViz2 is the visualizer; there's no Gazebo.
 
-**Status:** done and verified on real KITTI data: the environment, the KITTI → rosbag2 converter, the 2D detector (YOLO11n through ONNX Runtime C++), the LiDAR → image projection, and a 3D position for each detection from the LiDAR points inside its box. The detector's pre- and post-processing matches Ultralytics on real KITTI frames, and the node keeps up with the bags' 10 Hz at ~23 ms per frame on the CPU (~17 ms with Core ML). Projected LiDAR points line up with the cars, pedestrians and poles in the image. Every frame of both test sequences is fused, and the 3D positions land on the GT boxes of the cars in RViz2. Next: evaluation against KITTI ground truth, and tests + CI.
+**Status:** done and verified on real KITTI data: the environment, the KITTI → rosbag2 converter, the 2D detector (YOLO11n through ONNX Runtime C++), the LiDAR → image projection, a 3D position for each detection from the LiDAR points inside its box, and an evaluation against KITTI's labels. The detector's pre- and post-processing matches Ultralytics on real KITTI frames, and the node keeps up with the bags' 10 Hz at ~23 ms per frame on the CPU (~17 ms with Core ML); the fusion node adds ~1 ms. Projected LiDAR points line up with the cars, pedestrians and poles in the image. On sequences 0000, 0011 and 0016, every frame is fused. Matched cars are placed with a median lateral error of 0.2–0.3 m, but a median 1.4–1.8 m nearer than the center of their labeled box, because the LiDAR only sees the side facing it. Pedestrians land within ~0.1 m of their label from 10 to 40 m. Next: tests + CI.
 
 ## Setup
 
@@ -10,8 +10,9 @@ A C++ ROS 2 (Jazzy) pipeline that detects objects in the KITTI left color camera
 pixi install          # ROS 2 Jazzy, OpenCV, Eigen, ONNX Runtime, rosbags
 pixi run build        # colcon build of src/ (Ninja, Release)
 pixi run test         # build, then the C++ tests (gtest)
-pixi run test-tools   # Python tests for tools/
+pixi run test-tools   # Python tests for tools/ and eval/
 pixi run format       # clang-format every C++ file in src/
+pixi run eval 0000    # score a recorded run against KITTI's labels (see Evaluation)
 ```
 
 - **Running the built packages:** `pixi run ws <command>` sources `install/setup.bash` first, e.g. `pixi run ws ros2 launch kitti_bringup kitti.launch.py bag:=bags/kitti_0000`.
@@ -193,7 +194,7 @@ pixi run ws ros2 launch kitti_bringup projection.launch.py bag:=bags/kitti_0016 
 
 | Topic | Type | Content |
 |---|---|---|
-| `/fusion/detections_3d` | `vision_msgs/Detection3DArray` | one detection per 2D box with enough LiDAR points: the class and score of the 2D detection, and a position in the `camera_02` frame (x right, y down, z forward) |
+| `/fusion/detections_3d` | `vision_msgs/Detection3DArray` | one detection per 2D box with enough LiDAR points: the class and score of the 2D detection, a position in the `camera_02` frame (x right, y down, z forward), and as `id` the index of the 2D detection in the same frame's `/detector/detections` |
 | `/fusion/markers` | `visualization_msgs/MarkerArray` | a 0.5 m sphere per detection, green for cars and red for pedestrians, with one marker namespace per class |
 
 Both copy the header of the detections, so they carry the image's timestamp.
@@ -208,7 +209,7 @@ Both copy the header of the detections, so they carry the image's timestamp.
   - too few points and empty input
   - a median that ignores background bleed
   - back-projection undoing `project_points`
-- **Parameters** are read-only and range-checked when declared: `box_shrink` 0.1–1, `depth_percentile` 0–1, `min_points` 1–1000. An out-of-range value stops the node at startup. Every 2 s the node logs how many frames, boxes and boxes without a depth it has handled so far.
+- **Parameters** are read-only and range-checked when declared: `box_shrink` 0.1–1, `depth_percentile` 0–1, `min_points` 1–1000. An out-of-range value stops the node at startup. Every 2 s the node logs how many frames, boxes and boxes without a depth it has handled so far, and the mean and p95 of each stage (projecting the scan, the boxes, building and publishing the output) and of the whole callback.
 
 ```bash
 pixi run ws ros2 launch kitti_bringup fusion.launch.py bag:=bags/kitti_0000
@@ -216,6 +217,27 @@ pixi run ws ros2 launch kitti_bringup fusion.launch.py bag:=bags/kitti_0016 dept
 ```
 
 `fusion.launch.py` starts the detector and the fusion node and includes `kitti.launch.py`, so `use_coreml`, `rviz:=false` and `delay:=<seconds>` work as before. In RViz2 (fixed frame `velodyne`) the spheres appear among the point cloud and the GT boxes, and the Detections panel shows the 2D boxes they came from.
+
+## Evaluation
+
+`eval/eval_localization.py` scores recorded runs of the pipeline against KITTI's labels.
+
+```bash
+pixi run ws ros2 launch kitti_bringup eval.launch.py seq:=0000   # records results/kitti_0000
+pixi run eval 0000 0016 0011                                    # prints a Markdown report
+```
+
+- **Recording:** `eval.launch.py` starts the detector and the fusion node without RViz2, records `/detector/detections` and `/fusion/detections_3d` with `ros2 bag record`, plays `bags/kitti_<seq>`, and shuts everything down 2 s after playback ends. It takes the same parameters as `fusion.launch.py`, so a tuned run can be scored too. `ros2 bag record` won't overwrite a folder, so delete `results/kitti_<seq>` before recording a sequence again. `results/` is gitignored.
+- **Labels:** `label_02/<seq>.txt` and `calib/<seq>.txt` under `data/kitti_tracking/training/` (`--kitti-root` to change it), with KITTI's DontCare regions kept.
+- **2D and 3D together:** each 3D detection's `id` is the index of its 2D detection, so a box without enough LiDAR points still counts as a detection, just one without a position.
+- **Matching, per frame:** a detection matches a label of the same class at 2D IoU ≥ 0.5, one to one, taking pairs in order of IoU over the whole frame. As in KITTI's own evaluation, a leftover detection is ignored if it matches a Van (for Car) or a Person_sitting (for Pedestrian), or if at least half of its area lies in a DontCare region; otherwise it's a false positive. Cyclist isn't a neighbor of Pedestrian, so a cyclist detected as a person is a false positive. Car and Pedestrian labels left over are misses.
+- **Errors** of each matched position p against the label's box center g, both in `camera_02` (KITTI's `location` is the bottom center, in `camera_rect`):
+  - **position:** ‖p − g‖
+  - **range:** ‖p‖ − ‖g‖, negative when the prediction is nearer than the center
+  - **lateral:** the length of the part of p − g across the line of sight to g
+  - **range vs near surface:** ‖p‖ minus the distance along p's line of sight to where it enters the labeled 3D box (slab method). This compares the prediction with the surface the LiDAR can actually see.
+- **Report:** per class, by the label's range (0–10, 10–20, 20–40, 40+ m) and by KITTI occlusion level: the median and 90th percentile of each error (nearest rank, as in the fusion node), and how many labels the detector missed or matched without a depth.
+- **Tests:** 54 pytest cases, written before the code: IoU edges, greedy matching over the whole frame, neighbor classes and DontCare by area share, the three error components, ray–box entry checked against a box built from its 8 corners the way KITTI's devkit does, nearest-rank percentiles, range bins, reading recordings, and one end-to-end case.
 
 ## Notes
 
@@ -296,3 +318,51 @@ pixi run ws ros2 launch kitti_bringup fusion.launch.py bag:=bags/kitti_0016 dept
   - **The other launch files** with the profile: `detector.launch.py` processes 154 of 154 with RViz2 open, `projection.launch.py` 209 of 209 on 0016 with RViz2, and `fusion.launch.py` 209 of 209 both without RViz2 and with `use_coreml:=true`. `/tf_static` now arrives in time, so the first frames are no longer skipped for a missing transform.
   - **Fast DDS's built-in transport switches didn't help.** `FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA`, `SHM` and `UDPv4` keep the default segment size. On 0016 without RViz2 they gave 120–207 of 209 frames, within the run-to-run spread of the default (146–206).
   - **Costs:** no ROS traffic to or from other machines (everything here runs on one host). Command-line tools must also run through pixi (`pixi run ws ros2 topic hz ...`) to load the profile. A `ros2` daemon started before the change can't see the nodes, so stop it once with `pixi run ws ros2 daemon stop`. A run with RViz2 can leave its 64 MB segment behind in `/tmp/boost_interprocess`. `tools/ws_run.sh` runs `fastdds shm clean` first, which removes only segments that no running process holds.
+- **A4, evaluation:** sequences 0000, 0016 and 0011 (736 frames, every one fused), default parameters, ONNX Runtime on the CPU. The tables below summarize `pixi run eval 0000 0016 0011`; the full report also breaks everything down by occlusion level.
+
+  | Class | Labels | Matched | Missed | Matched without depth | False positives | Ignored |
+  |---|---|---|---|---|---|---|
+  | Car | 4,484 | 3,038 (68%) | 1,446 | 53 | 950 | 837 |
+  | Pedestrian | 2,250 | 1,592 (71%) | 658 | 0 | 718 | 198 |
+
+  Errors of the matched detections with a depth, by the label's range from the camera (medians unless noted):
+
+  | Class, range | n | Position, median / p90 | Range | Lateral | Range vs near surface | Labels missed | Matched without depth |
+  |---|---|---|---|---|---|---|---|
+  | Car, 0–10 m | 272 | 1.72 / 1.92 m | −1.64 m | 0.30 m | 0.31 m | 4.6% | 0 |
+  | Car, 10–20 m | 662 | 1.51 / 1.80 m | −1.37 m | 0.19 m | 0.39 m | 13.0% | 0 |
+  | Car, 20–40 m | 1,489 | 1.52 / 2.08 m | −1.48 m | 0.17 m | 0.26 m | 35.5% | 0 |
+  | Car, 40+ m | 562 | 1.89 / 12.09 m | −1.84 m | 0.16 m | 0.17 m | 45.6% | 53 (8.6%) |
+  | Pedestrian, 0–10 m | 309 | 0.32 / 1.09 m | −0.03 m | 0.09 m | 0.48 m | 39.1% | 0 |
+  | Pedestrian, 10–20 m | 723 | 0.11 / 0.27 m | −0.01 m | 0.08 m | 0.58 m | 22.9% | 0 |
+  | Pedestrian, 20–40 m | 554 | 0.10 / 0.21 m | 0.03 m | 0.08 m | 0.52 m | 27.2% | 0 |
+  | Pedestrian, 40+ m | 6 | 0.17 / 0.24 m | 0.01 m | 0.17 m | 0.46 m | 86.4% | 0 |
+
+  - **Near-surface bias, cars:** every range bin puts the car a median 1.4–1.8 m nearer than the center of its labeled box, and almost all of the position error is along the line of sight (lateral 0.16–0.30 m). Measured against where the line of sight enters the labeled box instead, the prediction is only 0.17–0.39 m behind that face: the median depth spreads over the visible surface rather than its nearest point. So the LiDAR depth is accurate; the gap is the distance from the visible side to the middle of the car, which one ray and one depth can't recover. Adding half the car's expected depth along the line of sight, from its size and heading, would be the natural correction.
+  - **Pedestrians land on the label center** (range median −0.03 to +0.03 m in every bin). A person is thin, so the side the LiDAR sees is close to the center. KITTI gives each pedestrian track one fixed-size box (1.02 × 0.79 m on average), deeper than the person, which is why the box's near face is ~0.5 m in front of the prediction.
+  - **The long tail is occlusion and range.** The car p90 jumps to 12.1 m beyond 40 m and to 10.2 m for largely occluded cars (1.9 m fully visible): the shrunk box takes in the car in front or the background behind, and the median takes their depth.
+  - **Too few LiDAR points only matters beyond 40 m.** None of the 2,423 cars matched within 40 m lacks a depth; beyond 40 m, 53 of 615 (8.6%) do. No matched pedestrian lacks one. Of A3's 89 boxes without a depth in 0000, 70 lie in DontCare regions and the other 19 are near no label.
+  - **Most misses are box disagreements, not missed objects.** For each missed label, the nearest detection of the same class:
+
+    | Missed labels | Detection at IoU ≥ 0.5, matched to a neighboring label | IoU 0.3–0.5 | IoU 0.1–0.3 | None |
+    |---|---|---|---|---|
+    | Car (1,446) | 195 | 596 | 269 | 386 |
+    | Pedestrian (658) | 296 | 206 | 37 | 119 |
+
+    - **KITTI's 2D box is the projection of the whole 3D box**, hidden parts included: for every car label, its width equals the projected 3D box's width (ratio 1.00). YOLO boxes only what it sees. In the 596 car pairs at IoU 0.3–0.5, the detection is a median 0.58 of the label's width at the same height, and 555 of those cars are partly or largely occluded (435 of the 596 are in 0011, which has the most cars). Each such pair counts twice, as a miss and a false positive (512 of the 950 car false positives sit on a missed car). That's also why 79% of largely occluded cars count as missed.
+    - **People walking together get one box.** 295 of the 296 pedestrians whose box matched a neighbor are in 0016's groups: a second box overlapping the first by more than 0.5 is removed by NMS, or YOLO never proposes it.
+    - **Truly undetected:** 386 cars (27% of car misses) and 119 pedestrians (18%, 87 of them in 0011) have no detection of their class nearby.
+  - **False positives and ignored detections:** 364 of the 718 pedestrian false positives overlap a Cyclist label (the cyclist in 0000 alone gives 152), the known issue from A1. 285 car false positives are nowhere near a label. Ignored: 295 cars on Vans (the van in 0000, among others), and 542 cars and 198 pedestrians in DontCare regions.
+  - **Latency per node** on an Apple M4, sequence 0000, steady-state 2 s windows from two runs (with and without RViz2), ONNX Runtime on the CPU:
+
+    | Node, stage | Mean | p95 |
+    |---|---|---|
+    | Detector, preprocess | 0.8 ms | 0.9–1.1 ms |
+    | Detector, inference | 21–26 ms | 23–26 ms |
+    | Detector, postprocess | 0.7–0.8 ms | 1.0 ms |
+    | Fusion, projecting the scan | 0.7–0.9 ms | 0.9–1.1 ms |
+    | Fusion, boxes | 0.07–0.26 ms | 0.10–0.32 ms |
+    | Fusion, output | 0.04–0.05 ms | 0.05–0.07 ms |
+    | Fusion, whole callback | 0.8–1.1 ms | 1.1–1.3 ms |
+
+    The fusion node is ~4% of the detector's time. Projecting the ~120,000-point scan costs the same every frame; the boxes stage grows with the number of boxes (0.08 ms at ~4 per frame, 0.26 ms at ~16), since every box scans every projected point. One detector window in the run without RViz2 reached an inference p95 of 50 ms. Both nodes time only their own callbacks, not the wait in the synchronizer for the detector's output (~30 ms, see the transport note).

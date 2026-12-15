@@ -5,6 +5,7 @@
 // Publishes vision_msgs/Detection3DArray, plus markers for RViz2.
 #pragma once
 
+#include <detector_cpp/latency_stats.hpp>
 #include <message_filters/subscriber.hpp>
 #include <message_filters/time_synchronizer.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -60,6 +61,12 @@ class FusionNode : public rclcpp::Node {
   std::size_t boxes_no_depth_ = 0;  // ... that had too few LiDAR points for a depth
   std::size_t logged_frames_ = 0;
   rclcpp::TimerBase::SharedPtr log_timer_;
+
+  // callback time per stage (ms) for the 2s log
+  detector_cpp::LatencyStats project_stats_;
+  detector_cpp::LatencyStats boxes_stats_;
+  detector_cpp::LatencyStats output_stats_;
+  detector_cpp::LatencyStats total_stats_;
 };
 
 }  // namespace fusion_cpp

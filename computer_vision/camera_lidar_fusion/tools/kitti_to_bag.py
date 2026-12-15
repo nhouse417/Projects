@@ -134,12 +134,13 @@ class Label:
     rotation_y: float
 
 
-def parse_labels(path: Path) -> dict[int, list[Label]]:
-    """Parse a label_02 file into {frame: [Label]}, dropping DontCare."""
+def parse_labels(path: Path, keep_dontcare: bool = False) -> dict[int, list[Label]]:
+    """Parse a label_02 file into {frame: [Label]}. DontCare regions are
+    dropped unless `keep_dontcare` (the evaluation needs them)."""
     by_frame: dict[int, list[Label]] = {}
     for line in path.read_text().splitlines():
         f = line.split()
-        if len(f) < 17 or f[2] == "DontCare":
+        if len(f) < 17 or (f[2] == "DontCare" and not keep_dontcare):
             continue
         lab = Label(
             frame=int(f[0]), track_id=int(f[1]), type=f[2],

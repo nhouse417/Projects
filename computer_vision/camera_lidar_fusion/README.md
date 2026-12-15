@@ -6,6 +6,25 @@ A C++ ROS 2 (Jazzy) pipeline that detects objects in the KITTI left color camera
 
 **Status:** done and verified on real KITTI data: the environment, the KITTI → rosbag2 converter, the 2D detector (YOLO11n through ONNX Runtime C++), the LiDAR → image projection, a 3D position for each detection from the LiDAR points inside its box, and an evaluation against KITTI's labels. The detector's pre- and post-processing matches Ultralytics on real KITTI frames, and the node keeps up with the bags' 10 Hz at ~23 ms per frame on the CPU (~17 ms with Core ML); the fusion node adds ~1 ms. Projected LiDAR points line up with the cars, pedestrians and poles in the image. On sequences 0000, 0011 and 0016, every frame is fused. Matched cars are placed with a median lateral error of 0.2–0.3 m, but a median 1.4–1.8 m nearer than the center of their labeled box, because the LiDAR only sees the side facing it. Pedestrians land within ~0.1 m of their label from 10 to 40 m. GitHub Actions checks the formatting, builds, and runs the C++ and Python tests on Linux for every change.
 
+## Results
+
+KITTI tracking sequences 0000, 0011 and 0016 (736 frames, every one fused), default parameters, scored against KITTI's labels with `pixi run eval`. Errors are medians over the detections matched to a label, measured against the center of the label's 3D box; "within 20 m" goes by the label's distance from the camera.
+
+| | Car, within 20 m | Car, all | Pedestrian, within 20 m | Pedestrian, all |
+|---|---|---|---|---|
+| Labeled objects | 1,046 | 4,484 | 1,445 | 2,250 |
+| Detected (2D IoU ≥ 0.5) ¹ | 89% | 68% | 71% | 71% |
+| Detections given a 3D position | 100% | 98% | 100% | 100% |
+| Position error, median / p90 | 1.60 / 1.83 m | 1.63 / 2.16 m | 0.12 / 0.89 m | 0.11 / 0.63 m |
+| Range error (negative: nearer) ² | −1.54 m | −1.58 m | −0.01 m | +0.01 m |
+| Range error vs the box's near face ² | +0.34 m | +0.27 m | +0.57 m | +0.55 m |
+| Lateral error | 0.21 m | 0.18 m | 0.08 m | 0.08 m |
+
+On an Apple M4, the detector takes ~23 ms per frame on the CPU (~17 ms with Core ML) and the fusion node ~1 ms, so the pipeline keeps up with the bags' 10 Hz.
+
+1. Most missed labels aren't missed objects. KITTI's 2D box covers the whole object, hidden parts included, while YOLO boxes only what it sees, so a partly occluded car often overlaps its label at IoU 0.3–0.5. Breakdown in the A4 note.
+2. The LiDAR only sees the side of a car facing the sensor, so the estimate lands ~1.5 m in front of the box center (the near-surface bias); measured from where the line of sight enters the labeled box, it's ~0.3 m behind that face. A pedestrian is thin, so the estimate lands on the label center; KITTI's fixed-size pedestrian box is deeper than the person, which puts its near face ~0.5 m in front of it.
+
 ## Setup
 
 ```bash

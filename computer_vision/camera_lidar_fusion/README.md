@@ -1,8 +1,10 @@
 # Camera–LiDAR Fusion on KITTI
 
+[![CI](https://github.com/nhouse417/Projects/actions/workflows/camera_lidar_fusion.yml/badge.svg?branch=main)](https://github.com/nhouse417/Projects/actions/workflows/camera_lidar_fusion.yml)
+
 A C++ ROS 2 (Jazzy) pipeline that detects objects in the KITTI left color camera, uses the Velodyne LiDAR to estimate each object's 3D position, and evaluates the result against KITTI ground truth. Runs on macOS and Linux with RoboStack + pixi. RViz2 is the visualizer; there's no Gazebo.
 
-**Status:** done and verified on real KITTI data: the environment, the KITTI → rosbag2 converter, the 2D detector (YOLO11n through ONNX Runtime C++), the LiDAR → image projection, a 3D position for each detection from the LiDAR points inside its box, and an evaluation against KITTI's labels. The detector's pre- and post-processing matches Ultralytics on real KITTI frames, and the node keeps up with the bags' 10 Hz at ~23 ms per frame on the CPU (~17 ms with Core ML); the fusion node adds ~1 ms. Projected LiDAR points line up with the cars, pedestrians and poles in the image. On sequences 0000, 0011 and 0016, every frame is fused. Matched cars are placed with a median lateral error of 0.2–0.3 m, but a median 1.4–1.8 m nearer than the center of their labeled box, because the LiDAR only sees the side facing it. Pedestrians land within ~0.1 m of their label from 10 to 40 m. Next: tests + CI.
+**Status:** done and verified on real KITTI data: the environment, the KITTI → rosbag2 converter, the 2D detector (YOLO11n through ONNX Runtime C++), the LiDAR → image projection, a 3D position for each detection from the LiDAR points inside its box, and an evaluation against KITTI's labels. The detector's pre- and post-processing matches Ultralytics on real KITTI frames, and the node keeps up with the bags' 10 Hz at ~23 ms per frame on the CPU (~17 ms with Core ML); the fusion node adds ~1 ms. Projected LiDAR points line up with the cars, pedestrians and poles in the image. On sequences 0000, 0011 and 0016, every frame is fused. Matched cars are placed with a median lateral error of 0.2–0.3 m, but a median 1.4–1.8 m nearer than the center of their labeled box, because the LiDAR only sees the side facing it. Pedestrians land within ~0.1 m of their label from 10 to 40 m. GitHub Actions checks the formatting, builds, and runs the C++ and Python tests on Linux for every change.
 
 ## Setup
 
@@ -12,6 +14,7 @@ pixi run build        # colcon build of src/ (Ninja, Release)
 pixi run test         # build, then the C++ tests (gtest)
 pixi run test-tools   # Python tests for tools/ and eval/
 pixi run format       # clang-format every C++ file in src/
+pixi run format-check # fail if any C++ file isn't formatted (what CI runs)
 pixi run eval 0000    # score a recorded run against KITTI's labels (see Evaluation)
 ```
 
@@ -239,6 +242,25 @@ pixi run eval 0000 0016 0011                                    # prints a Markd
 - **Report:** per class, by the label's range (0–10, 10–20, 20–40, 40+ m) and by KITTI occlusion level: the median and 90th percentile of each error (nearest rank, as in the fusion node), and how many labels the detector missed or matched without a depth.
 - **Tests:** 54 pytest cases, written before the code: IoU edges, greedy matching over the whole frame, neighbor classes and DontCare by area share, the three error components, ray–box entry checked against a box built from its 8 corners the way KITTI's devkit does, nearest-rank percentiles, range bins, reading recordings, and one end-to-end case.
 
+## Tests and CI
+
+| Suite | Covers | Cases |
+|---|---|---|
+| `detector_cpp/test_yolo` (gtest) | letterbox, unletterbox, decode, IoU, NMS | 24 |
+| `detector_cpp/test_latency_stats` | mean, p95 (nearest rank), clear | 6 |
+| `detector_cpp/test_reference` | the whole C++ pre/post-processing vs Ultralytics on two KITTI frames, CPU and Core ML | 4 |
+| `fusion_cpp/test_projection` | LiDAR → pixel with a known K, image edges, points behind the camera, the real KITTI calibration vs P2 · R0_rect · Tr_velo_cam; back-projection | 14 |
+| `fusion_cpp/test_box_depth` | box shrinking, in-box depths, robust depth incl. the empty and too-few-points cases | 13 |
+| `tests/test_kitti_to_bag.py` (pytest) | the converter, on a synthetic sequence with real calibration | 12 |
+| `tests/test_eval_localization.py` | the evaluation (see above) | 54 |
+| `tests/test_merge_compile_commands.py` | the IntelliSense helper | 2 |
+
+`colcon test-result` reports 66 for the C++ side: the 61 cases plus one entry per test executable.
+
+- **Tests first:** for the core functions, the tests were written before the code and checked against deliberately broken versions (row-major output reads, a missing BGR→RGB, class-agnostic NMS, an inverted transform, range instead of depth, floor instead of nearest rank, and so on) to make sure each mistake fails a test.
+- **CI:** `.github/workflows/camera_lidar_fusion.yml` at the monorepo root runs on pushes to main and on pull requests that change this folder. On `ubuntu-latest`, pixi installs the default environment from the same `pixi.lock` used on macOS (`--locked`, so a stale lockfile fails the run), then runs `pixi run format-check`, `pixi run test` (colcon build + gtest) and `pixi run test-tools` (pytest). The test steps still run after a format failure, so one push shows every problem. The environment is cached, written only by runs on main.
+- **Skipped in CI:** `test_reference` needs the exported model and two KITTI frames, which aren't in the repo (the weights are AGPL-3.0 and KITTI can't be redistributed), and its Core ML half needs macOS, so all 4 cases skip there. Run it locally after `pixi run export-yolo`.
+
 ## Notes
 
 - **Step 0 (converter):** tested on a synthetic sequence with real KITTI calibration. Tests cover parsing, timestamps, image/cloud round-trip, GT box placement, `/tf_static` latching, and agreement with the KITTI projection chain. `ros2 bag play` runs at 10 Hz, and `tf2_echo velodyne camera_02` shows the camera 0.27 m ahead of and 7 cm below the LiDAR.
@@ -366,3 +388,4 @@ pixi run eval 0000 0016 0011                                    # prints a Markd
     | Fusion, whole callback | 0.8–1.1 ms | 1.1–1.3 ms |
 
     The fusion node is ~4% of the detector's time. Projecting the ~120,000-point scan costs the same every frame; the boxes stage grows with the number of boxes (0.08 ms at ~4 per frame, 0.26 ms at ~16), since every box scans every projected point. One detector window in the run without RViz2 reached an inference p95 of 50 ms. Both nodes time only their own callbacks, not the wait in the synchronizer for the detector's output (~30 ms, see the transport note).
+- **A5, CI:** the first run on Linux passed with no code changes, although everything had been built with clang 21 on macOS until now: gcc 15.3.0 gave no warnings, the C++ tests gave 66 with 0 failures and the 4 reference cases skipped, and pytest gave 68 passed. A run without a cache takes 2 min 31 s: 38 s to install the environment, 2 s for the format check, 1 min 42 s to build and run the C++ tests, and 2 s for pytest. Each check was also confirmed to fail when it should: a misformatted file makes `pixi run format-check` exit 1, and a deliberately failing gtest makes `pixi run test` exit 1 (through `colcon test-result`). The unit tests the brief asks for in A5 (projection with a known point and calibration, robust depth with empty and few points) were written in A2 and A3, before the code they test.

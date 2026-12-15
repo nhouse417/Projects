@@ -4,7 +4,11 @@
 
 A C++ ROS 2 (Jazzy) pipeline that detects objects in the KITTI left color camera, uses the Velodyne LiDAR to estimate each object's 3D position, and evaluates the result against KITTI ground truth. Runs on macOS and Linux with RoboStack + pixi. RViz2 is the visualizer; there's no Gazebo.
 
-**Status:** done and verified on real KITTI data: the environment, the KITTI → rosbag2 converter, the 2D detector (YOLO11n through ONNX Runtime C++), the LiDAR → image projection, a 3D position for each detection from the LiDAR points inside its box, and an evaluation against KITTI's labels. The detector's pre- and post-processing matches Ultralytics on real KITTI frames, and the node keeps up with the bags' 10 Hz at ~23 ms per frame on the CPU (~17 ms with Core ML); the fusion node adds ~1 ms. Projected LiDAR points line up with the cars, pedestrians and poles in the image. On sequences 0000, 0011 and 0016, every frame is fused. Matched cars are placed with a median lateral error of 0.2–0.3 m, but a median 1.4–1.8 m nearer than the center of their labeled box, because the LiDAR only sees the side facing it. Pedestrians land within ~0.1 m of their label from 10 to 40 m. GitHub Actions checks the formatting, builds, and runs the C++ and Python tests on Linux for every change.
+![RViz2 during sequence 0000: the camera image with 2D detections above, the LiDAR scan with KITTI's 3D boxes and the fused 3D positions below](docs/fusion_0000.webp)
+
+*Sequence 0000 in RViz2 at its real 10 Hz. Top: the camera image with the detector's boxes (green Car, red Pedestrian). Bottom: the LiDAR scan, KITTI's labeled 3D boxes (wireframes), and the fusion node's 3D position for each detection (spheres, same colors). Data from the [KITTI Vision Benchmark Suite](https://www.cvlibs.net/datasets/kitti/), CC BY-NC-SA 3.0.*
+
+**Status:** complete and verified on real KITTI data: a KITTI → rosbag2 converter, a 2D detector (YOLO11n on ONNX Runtime C++, its pre- and post-processing checked against Ultralytics), the LiDAR → image projection, a 3D position for each detection from the LiDAR points inside its box, and an evaluation against KITTI's labels. GitHub Actions checks the formatting, builds, and runs the C++ and Python tests on Linux for every change.
 
 ## Results
 
@@ -24,6 +28,36 @@ On an Apple M4, the detector takes ~23 ms per frame on the CPU (~17 ms with Core
 
 1. Most missed labels aren't missed objects. KITTI's 2D box covers the whole object, hidden parts included, while YOLO boxes only what it sees, so a partly occluded car often overlaps its label at IoU 0.3–0.5. Breakdown in the A4 note.
 2. The LiDAR only sees the side of a car facing the sensor, so the estimate lands ~1.5 m in front of the box center (the near-surface bias); measured from where the line of sight enters the labeled box, it's ~0.3 m behind that face. A pedestrian is thin, so the estimate lands on the label center; KITTI's fixed-size pedestrian box is deeper than the person, which puts its near face ~0.5 m in front of it.
+
+## Architecture
+
+```mermaid
+flowchart TD
+  bag[("ros2 bag play<br/>KITTI sequence at 10 Hz")]
+  det["detector_node (C++)<br/>letterbox → YOLO11n on ONNX Runtime → decode → NMS"]
+  fus["fusion_node (C++)<br/>exact-time sync → project the scan → depth in the shrunk box → back-project"]
+  proj["projection_node (C++)<br/>LiDAR points on the image, colored by depth"]
+  rviz["RViz2"]
+  rec[("ros2 bag record")]
+  ev["eval/eval_localization.py<br/>scored against KITTI's labels"]
+
+  bag -- "/kitti/camera/image_raw" --> det
+  bag -- "/kitti/camera/camera_info<br/>/kitti/velodyne/points<br/>/tf_static" --> fus
+  bag -. "image, camera_info, points" .-> proj
+  bag -- "points, /kitti/gt/objects" --> rviz
+  det -- "/detector/detections<br/>Detection2DArray" --> fus
+  det -- "/detector/image_annotated" --> rviz
+  fus -- "/fusion/markers" --> rviz
+  proj -. "/projection/overlay" .-> rviz
+  det -- "/detector/detections" --> rec
+  fus -- "/fusion/detections_3d<br/>Detection3DArray" --> rec
+  rec --> ev
+```
+
+- **[Detector node](#detector-node):** turns each camera image into 2D boxes for cars and pedestrians, ~23 ms per frame.
+- **[Fusion node](#3d-detections):** pairs each frame's boxes with its camera calibration and LiDAR scan by exact timestamp. It moves the scan into the camera frame with tf2 (`velodyne → camera_rect → camera_02`, from `/tf_static`) and projects it with K. Then, for each box, it takes the median depth of the points inside the box shrunk to 80%, and back-projects the box center at that depth. ~1 ms per frame.
+- **[Projection node](#projection-overlay)** (dashed): the debug view used to check the calibration before building the fusion node.
+- **[Evaluation](#evaluation):** `eval.launch.py` runs the two nodes without RViz2 and records their output; the evaluation script scores it offline.
 
 ## Setup
 
@@ -162,7 +196,7 @@ pixi run export-yolo     # first run downloads yolo11n.pt; writes models/yolo11n
 
 ### Reference check against Ultralytics
 
-`test_reference` runs the C++ pipeline on frame 0 of sequences 0000 and 0016 and compares the boxes with Ultralytics' own predict, within 1 px. The boxes are committed in `src/detector_cpp/test/data/`. KITTI images can't be redistributed, so the test reads the frames from `data/kitti_tracking/` (or `KITTI_ROOT`) and skips when the model or the frames are missing (as in CI):
+`test_reference` runs the C++ pipeline on frame 0 of sequences 0000 and 0016 and compares the boxes with Ultralytics' own predict, within 1 px. The boxes are committed in `src/detector_cpp/test/data/`. KITTI's frames aren't in the repo, so the test reads them from `data/kitti_tracking/` (or `KITTI_ROOT`) and skips when the model or the frames are missing (as in CI):
 
 ```bash
 pixi run yolo-reference   # writes the fixtures; --kitti-root to read frames from elsewhere
@@ -278,7 +312,22 @@ pixi run eval 0000 0016 0011                                    # prints a Markd
 
 - **Tests first:** for the core functions, the tests were written before the code and checked against deliberately broken versions (row-major output reads, a missing BGR→RGB, class-agnostic NMS, an inverted transform, range instead of depth, floor instead of nearest rank, and so on) to make sure each mistake fails a test.
 - **CI:** `.github/workflows/camera_lidar_fusion.yml` at the monorepo root runs on pushes to main and on pull requests that change this folder. On `ubuntu-latest`, pixi installs the default environment from the same `pixi.lock` used on macOS (`--locked`, so a stale lockfile fails the run), then runs `pixi run format-check`, `pixi run test` (colcon build + gtest) and `pixi run test-tools` (pytest). The test steps still run after a format failure, so one push shows every problem. The environment is cached, written only by runs on main.
-- **Skipped in CI:** `test_reference` needs the exported model and two KITTI frames, which aren't in the repo (the weights are AGPL-3.0 and KITTI can't be redistributed), and its Core ML half needs macOS, so all 4 cases skip there. Run it locally after `pixi run export-yolo`.
+- **Skipped in CI:** `test_reference` needs the exported model and two KITTI frames, which aren't in the repo (the weights are AGPL-3.0, and KITTI is downloaded separately), and its Core ML half needs macOS, so all 4 cases skip there. Run it locally after `pixi run export-yolo`.
+
+## Limitations and next steps
+
+| Limitation | Effect, measured in the evaluation | Next step |
+|---|---|---|
+| **A point on the surface, not a box.** The position is the box center's line of sight at the median LiDAR depth, and the LiDAR only sees the side facing it. | Cars land a median 1.5 m nearer than the center of their labeled box. | Fit a 3D box (center, size, heading) to the in-box points, for example with L-shape fitting in bird's-eye view. |
+| **One median per box.** Points from a car in front or the background behind are in the box too. | Car p90 position error of 10.2 m for largely occluded cars and 12.1 m beyond 40 m (1.9 m fully visible). | Cluster the in-box depths and take the nearest cluster with enough points, or use instance masks instead of boxes. |
+| **Sparse LiDAR at range.** | 53 of 615 matched cars beyond 40 m (8.6%) have fewer than 5 points in the box and get no position; none within 40 m. | Accept fewer points with a lower confidence, or carry the position over from earlier frames with a tracker. |
+| **COCO classes.** The detector is pretrained on COCO, which has no cyclist or van class. | Cyclists come back as pedestrians: 364 of the 718 pedestrian false positives. Vans come back as cars (ignored in scoring, as in KITTI's own evaluation). | Fine-tune on KITTI's Car, Van, Pedestrian and Cyclist classes. |
+| **Crowds.** People walking together overlap enough that NMS keeps one box. | 295 missed pedestrians in 0016 sat under a neighbor's box. | A detector trained on crowds, or a per-class NMS threshold. |
+| **Whole-object labels vs visible-part detections.** KITTI's 2D box includes hidden parts; YOLO's doesn't. | 596 cars counted as missed with a detection at IoU 0.3–0.5, 555 of them occluded. | Score with 3D metrics (KITTI's 3D AP), or match on the visible part of the label. |
+| **Every frame on its own.** | No velocity, and a box without enough points has no position that frame. | Multi-object tracking (Kalman filter and Hungarian matching). |
+| **Bag replay with shared timestamps.** Every topic in a KITTI frame has the same stamp. | Exact-time sync pairs every frame here. | Approximate-time sync and motion compensation of the scan for live sensors, which aren't triggered together. |
+
+- **Scope:** 3 of KITTI tracking's 21 training sequences (736 frames), latency on an Apple M4 only, and CI runs the unit tests but not the nodes. A launch test on a small synthetic bag would cover the nodes end to end in CI.
 
 ## Notes
 

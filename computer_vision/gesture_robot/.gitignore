@@ -11,6 +11,10 @@ SESSION_NOTES.md
 # Accuracy trial results from scripts/accuracy_trials.py — local data
 accuracy_*.csv
 
+# Latency results from scripts/latency_ros.py, and the slow-motion videos
+latency_*.csv
+latency_videos/
+
 # pixi environment (recreate with `pixi install`)
 .pixi/*
 !.pixi/config.toml

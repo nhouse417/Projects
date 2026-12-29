@@ -55,7 +55,7 @@ the robot does the mapped action: **paper → forward, scissors → rotate, rock
 | Metric | How to measure | v1 | v2 |
 |---|---|---|---|
 | Rate at rest | `ros2 topic hz /gesture/event` (no hand in view) | ~1 Hz (heartbeat) | 1.00 Hz (heartbeat) |
-| Hand → robot latency | slow-mo video of hand + robot, frames ÷ fps | ≈ equal ² | ≈ equal ² |
+| Hand → robot latency | slow-mo video of a card reveal, frames ÷ fps ² | 708 ms to start, 675 ms to stop (medians) | not timed; expected close to v1 ² |
 | Device → ROS latency | `scripts/benchmark_latency.py` (header stamp vs receive) | n/a | n/a ¹ |
 | Recovery time | time from reconnect until messages resume | ~7 s (replug) | ~9 s (reboot) |
 | Dropped messages | bad-line count (v1 bridge) / publish failures (v2) over 10 min | 1 bad line (a partial line at connect; 0 after, over ~17 min / 1004 msgs, max gap 1.15 s) | 0 / 10 min (695 msgs, max gap 1.22 s, no reboots) |
@@ -69,10 +69,11 @@ the slow-motion video (one camera sees the hand and the robot) is the fair
 end-to-end measurement for both versions. The stamp being off is cosmetic for the
 robot — the behavior node times out on message *arrival*, not on the stamp.
 
-² Not timed with video. It is ≈ equal across versions because the dominant delay
-is the shared 5-frame debouncer confirmation (~hundreds of ms at the camera's
-frame rate), identical in both, while the transport adds only a few ms (USB vs
-Wi-Fi). See the write-up.
+² Timed on v1 only, with 13 start trials and 6 stop trials. The method and the
+breakdown are in [Hand → robot latency (v1)](#hand--robot-latency-v1) below.
+v2 should be close to v1. About 90% of the time is spent before ROS, in the
+camera and the 5-frame debouncer, which both versions share, while the
+transport adds only a few ms (USB vs Wi-Fi).
 
 ### How to measure
 
@@ -83,10 +84,14 @@ Wi-Fi). See the write-up.
   `ros2 topic hz /gesture/event` is the simpler rate check. The script reports
   device → ROS latency as n/a on this setup (footnote 1), so the hand → robot
   video is the latency measurement.
-- **Hand → robot latency** — film your hand and the turtlesim window together at a
-  known frame rate (a phone's slow-motion mode is ~120–240 fps). Count the frames
-  from your hand reaching the gesture to the robot reacting, and divide by fps.
-  This is the only measurement that spans the whole pipeline on one clock.
+- **Hand → robot latency** — run `python3 scripts/latency_ros.py` for the whole
+  session. Hold the gesture behind a card in front of the camera, and film the
+  card, the camera and the screen in slow motion (a phone's slow-motion mode is
+  ~120–240 fps). Pull the card away for a start trial, and slide it back in
+  front of the hand for a stop trial. Count the frames from the lens appearing
+  or disappearing to the `latency_ros.py` terminal printing the command, and
+  divide by the frame rate. Keep that terminal out of the card's path. This is
+  the only measurement that spans the whole pipeline on one clock.
 - **Recovery time** — break the transport, **restore it immediately**, and read
   the largest gap from `benchmark_latency.py` running across it. The gap measures
   the whole outage, so restore right away or it counts your delay too. Cleanest
@@ -99,6 +104,40 @@ Wi-Fi). See the write-up.
 - **Dropped messages** — v1: the bridge counts and logs the malformed lines it
   skips; v2: the device logs publish failures (`ros_link`). Run ~10 min of normal
   gesturing and record the count for each.
+
+## Hand → robot latency (v1)
+
+Measured on v1 with turtlesim.
+
+**Method**
+- For a start trial, hold the gesture behind a card in front of the camera, then pull the card away. For a stop trial, slide the card back in front of the hand while the turtle moves.
+- A phone films the card, the camera and the screen in slow motion at 120 fps, so each frame is 8.33 ms. AirDrop exported the clip as a 30 fps file slowed 4×. The normal-speed sections at both ends were left out.
+- A trial starts on the first frame where the camera's lens is visible (start trials) or hidden (stop trials).
+- A trial ends on the frame where the `scripts/latency_ros.py` terminal prints its line, which is when the behavior node's command arrives. The turtle moves within one turtlesim update (about 16 ms) of that.
+- Each print was matched to its row in the script's CSV by time. So the ROS share of each trial is the script's own measurement, and the rest is the time before ROS.
+
+| Measure | Trials | Median | Range |
+|---|---|---|---|
+| **Start: lens uncovered → command sent** | 13 | **708 ms** | 575–1042 ms |
+| Paper → forward | 5 | 742 ms | 717–750 ms |
+| Scissors → rotate | 8 | 658 ms | 575–1042 ms |
+| Before ROS: camera, debouncer, serial, bridge | 13 | 642 ms | 558–942 ms |
+| ROS side: behavior node | 13 | 56 ms | 11–100 ms |
+| **Stop: lens covered → stop command sent** | 6 | **675 ms** | 508–1133 ms |
+| Before ROS | 6 | 616 ms | 446–1116 ms |
+
+Over the whole session, `latency_ros.py` timed 56 changes: median 61 ms, maximum 111 ms, with `cmd_vel` published every 99.9 ms (median).
+
+**Findings**
+- **Most of the start latency comes before ROS.** The 5-frame confirmation takes about 330–400 ms at the camera's 12–13 fps. The remaining ~250 ms is probably the camera's delay from capture to result, plus frames blurred by the moving card. The video can't separate the two; the device's raw-box log with timestamps could.
+- **The ROS share is the behavior node's 10 Hz velocity timer.** A new gesture waits 0–100 ms for the next tick. Publishing as soon as the gesture changes would remove about 50 ms on average.
+- **Stops take the 500 ms timeout plus processing.** Stop timing is less precise than start timing. From the phone's angle, the card can appear to cover the lens slightly before or after it actually blocks the camera's view of the hand. One stop (508 ms) is faster than the timeout allows, which shows this error.
+- **Paper (742 ms) and scissors (658 ms) differ, but 5 and 8 trials are too few to call that a real difference.** The slowest trial, a 1042 ms scissors, is genuine: the frames confirm both events.
+
+**Excluded trials**
+- The first ~50 s of the session. The turtle was pressed against a wall, and the terminal detections were unreliable.
+- 7 stop trials where the card hid the terminal. Moving the `latency_ros.py` terminal out of the card's path would recover these.
+- Reveals where the hand, rather than the card, hid the lens from the phone.
 
 ## Write-up
 
@@ -126,10 +165,12 @@ are all shared, so only the transport differs.
   only recovers a physical replug.
 - **Latency.** Device→ROS latency isn't cleanly measurable here — v1 stamps on the
   Mac (no device-side time to compare), and v2's micro-ROS time sync doesn't yield
-  a wall-clock stamp on this setup. Hand→robot latency was not timed, but it is
-  **≈ equal**: the dominant delay is the shared 5-frame debouncer (~hundreds of ms
-  at the camera's frame rate), while the transport adds only a few ms. Perceived
-  responsiveness is unchanged by the swap.
+  a wall-clock stamp on this setup. Hand→robot latency, timed on v1 with
+  slow-motion video, is a median of **708 ms** to start and **675 ms** to stop.
+  About 90% of the start latency is spent before ROS, in the camera and the
+  shared 5-frame debouncer, while the transport adds only a few ms. So v2 should
+  be close to v1 and perceived responsiveness is unchanged by the swap, although
+  v2 wasn't timed.
 
 **One observation, not a transport difference.** The robot occasionally reacted
 to a gesture that wasn't deliberately made (a false positive at rest, or a rock

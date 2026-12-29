@@ -104,6 +104,7 @@ gesture_robot/
 │   ├── gesture_behavior/       # C++ node: gestures -> velocity or joint trajectory
 │   ├── gesture_sim/            # hand xacro, ros2_control config, RViz view
 │   └── gesture_bringup/        # one launch file for the whole stack
+├── scripts/                    # accuracy_trials.py, benchmark_latency.py, agent build helpers
 └── tests/
     ├── debouncer_test.cpp      # host unit tests for the debouncer (C++)
     └── bridge_parser_test.py   # host unit tests for the bridge parser (Python)
@@ -274,6 +275,57 @@ python3 tests/bridge_parser_test.py
 The 24 debouncer tests cover flicker, low scores, the score threshold, a single missed frame, gaps that break a streak, the 500 ms timeout, switching gestures, unknown classes, and `millis()` wraparound.
 
 The bridge parser tests cover the wire-format contract: each gesture parsing, extra fields ignored, and dropping garbage, missing fields, bad types, and out-of-range gestures. That last case matters because this ROS build does not range-check `uint8`, so an out-of-range gesture would otherwise wrap (300 -> 44) at serialization. The parser (`gesture_bridge/parser.py`) is deliberately ROS-free so it can be tested this way; the full serial-read and publish path is checked with a pseudo-terminal harness that does need the ROS environment.
+
+## Accuracy test
+
+The unit tests check the code. This test measures the whole detection path, the camera's model and the debouncer together, the way the robot experiences it. `scripts/accuracy_trials.py` scores each trial at `/gesture/event`. You type the gesture you're about to make, make it, and the script records the first gesture the system confirms within 3 seconds, or `none` if it confirms nothing. Negative trials (`n`) cover empty scenes and hand shapes that aren't gestures. An optional note on each trial records the pose or condition.
+
+```bash
+# With the stack running (see "Running the stack"), in a second pixi shell:
+python3 scripts/accuracy_trials.py             # appends to accuracy_trials.csv (gitignored)
+python3 scripts/accuracy_trials.py --summary   # print the confusion matrix again
+```
+
+### Results
+
+80 trials on v1, at a fixed distance and lighting. **65 of 80 (81%) correct.**
+
+| Intended \ Detected | Paper | Rock | Scissors | None | Correct |
+|---|---|---|---|---|---|
+| **Paper** | **20** | 0 | 0 | 0 | 20/20 |
+| **Rock** | 0 | **10** | 3 | 6 | 10/19 |
+| **Scissors** | 0 | 1 | **20** | 0 | 20/21 |
+| **None** (negatives) | 3 | 0 | 2 | **15** | 15/20 |
+| **Precision** | 20/23 | 10/11 | 20/25 | | |
+
+Rock is the weak class, and the trial notes show that it depends on how the fist faces the camera:
+
+| Rock pose (trial note) | Trials | Rock | Scissors | None |
+|---|---|---|---|---|
+| Plain fist | 10 | **8** | 0 | 2 |
+| Back of hand | 3 | 1 | 1 | 1 |
+| Fingers toward camera | 2 | 1 | 0 | 1 |
+| Two fists | 2 | 0 | 0 | 2 |
+| Bear claw, or not fully closed | 2 | 0 | 2 | 0 |
+
+Each pose has only 1 to 3 trials, so this table shows a pattern, not precise rates. The camera's raw scores (set `LOG_RAW_BOXES` to 1 in the v1 sketch) explain the pattern:
+
+- **Thumb toward the camera:** rock scores 81 to 88 on every frame and confirms after 5 frames, about 330 ms.
+- **Back of hand:** rock scores 50 to 63, mostly below the debouncer's 0.60, and a competing scissors box (50 to 60) appears on the same hand. Too few frames clear the threshold to confirm, so the trial ends as `none`, or sometimes as scissors.
+- **Fingers toward the camera, thumb tucked:** no box at all. The scores fall below the camera's own `AT+TSCORE` of 50.
+
+### Findings
+
+- **Only rock depends on the pose.** Paper got 4 of 4 trials with variations, such as two hands or a half-open hand. Scissors got 3 of 4, including with a pen in the hand. Rock is reliable only with the thumb toward the camera. The back-of-hand miss is a threshold problem: a real rock signal falls just under 0.60. The thumb-tucked miss is a model problem: the pre-trained model gives it no score, so no threshold change can fix it.
+- **A missed rock still stops the robot.** In these misses the camera produced no usable box, so the debouncer reports `NONE` after 500 ms, and `NONE` stops a twist robot. The stop only comes later. The unsafe miss is rock read as scissors (3 of 19), which turns "stop" into "rotate".
+- **Empty scenes never triggered, but shapes that resemble gestures always did.** All 15 empty or covered-camera negatives stayed `none`. All 5 shape negatives triggered: three or four fingers up read as scissors, and two hands in view read as paper. The model has only three classes, so any hand maps to the nearest one. With two hands in view, the firmware acts on the highest-scoring box. All 5 false triggers were paper or scissors, so each would move the robot.
+- **The camera runs at about 12 to 13 fps**, measured from the raw-box log. The 5-frame confirmation therefore takes about 330 to 400 ms, which sets the floor for gesture-to-motion latency.
+
+Possible fixes, not implemented:
+- A lower threshold for rock only. A false rock only stops the robot, so rock is the safe class to accept with less confidence.
+- Fine-tuning the model on rock in each orientation and on hard negatives. That is outside this project's scope (see Goals).
+
+Until then, the supported rock pose is with the thumb toward the camera.
 
 ## Mac setup
 

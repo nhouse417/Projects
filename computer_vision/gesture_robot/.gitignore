@@ -8,6 +8,9 @@
 # Session handoff notes — working scratch, not project content
 SESSION_NOTES.md
 
+# Accuracy trial results from scripts/accuracy_trials.py — local data
+accuracy_*.csv
+
 # pixi environment (recreate with `pixi install`)
 .pixi/*
 !.pixi/config.toml

@@ -104,7 +104,7 @@ gesture_robot/
 │   ├── gesture_behavior/       # C++ node: gestures -> velocity or joint trajectory
 │   ├── gesture_sim/            # hand xacro, ros2_control config, RViz view
 │   └── gesture_bringup/        # one launch file for the whole stack
-├── scripts/                    # accuracy_trials.py, benchmark_latency.py, agent build helpers
+├── scripts/                    # accuracy_trials.py, latency_ros.py, benchmark_latency.py, agent build helpers
 └── tests/
     ├── debouncer_test.cpp      # host unit tests for the debouncer (C++)
     └── bridge_parser_test.py   # host unit tests for the bridge parser (Python)
@@ -326,6 +326,39 @@ Possible fixes, not implemented:
 - Fine-tuning the model on rock in each orientation and on hard negatives. That is outside this project's scope (see Goals).
 
 Until then, the supported rock pose is with the thumb toward the camera.
+
+## Latency test
+
+`scripts/latency_ros.py` times the ROS side: from each gesture change on `/gesture/event` to the behavior node's matching `cmd_vel`, with both times taken on the Mac's clock. The rest of the pipeline (the camera, the debouncer and the serial link) runs on the device, whose clock isn't synced to the Mac's, so the end-to-end number comes from a slow-motion video instead.
+
+```bash
+# With the stack running, in a second pixi shell. Ctrl-C prints the summary.
+python3 scripts/latency_ros.py --csv latency_ros_v1.csv     # gitignored
+```
+
+For the video, the gesture is held behind a card, and the card is pulled away. A trial starts on the first frame where the camera's lens is uncovered, and ends on the frame where the `latency_ros.py` terminal prints the command. A stop trial slides the card back in front of the hand. The 120 fps recording gives 8.33 ms per frame.
+
+### Results
+
+Measured on v1:
+
+| Measure | Trials | Median | Range |
+|---|---|---|---|
+| **Start: hand revealed → command sent** | 13 | **708 ms** | 575–1042 ms |
+| Before ROS: camera, debouncer, serial | 13 | 642 ms | 558–942 ms |
+| ROS side: behavior node | 13 | 56 ms | 11–100 ms |
+| **Stop: hand hidden → stop command sent** | 6 | **675 ms** | 508–1133 ms |
+
+The turtle moves within one turtlesim update (about 16 ms) of the command.
+
+### Findings
+
+- **About 90% of the start latency happens before ROS.** The debouncer's 5 frames take about 330 to 400 ms at the camera's 12 to 13 fps. The remaining ~250 ms is probably the camera's own delay from capture to result, plus frames blurred by the moving card. The video can't separate the two.
+- **The ROS side is the behavior node's 10 Hz velocity timer**, which makes a new gesture wait 0 to 100 ms (median 61 ms over all 56 changes in the session). Publishing as soon as the gesture changes would save about 50 ms on average.
+- **A stop takes the 500 ms timeout plus processing.** Its spread is wider, because from the phone's angle the card can appear to cover the lens slightly before or after it blocks the camera's view of the hand.
+- **The biggest lever is `frames_to_confirm`.** Each frame removed saves about 80 ms, but lets more false triggers through (see Accuracy test).
+
+[docs/benchmarks.md](docs/benchmarks.md#hand--robot-latency-v1) has the full breakdown, including which trials were excluded and why.
 
 ## Mac setup
 
